@@ -1,0 +1,171 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>AR RC Adventure</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;font-family:system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{display:block;position:relative}video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}#ui{position:fixed;inset:0;pointer-events:none;color:#fff;text-shadow:0 1px 3px #000}
+button,#pad{pointer-events:auto}
+button{border:3px solid #fff;border-radius:40px;background:#e8412c;color:#fff;font:bold 18px system-ui;padding:14px 20px}
+#top{position:absolute;top:8px;left:8px;right:8px;display:flex;justify-content:space-between;align-items:center;font-weight:bold}
+#menu{position:absolute;inset:0;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;background:#123b;pointer-events:auto;text-align:center;padding:16px}
+#pad{position:absolute;left:24px;bottom:24px;width:140px;height:140px;border-radius:50%;background:#fff4;border:3px solid #fff}
+#knob{position:absolute;left:42px;top:42px;width:56px;height:56px;border-radius:50%;background:#ffc20e}
+#btns{position:absolute;right:16px;bottom:16px;display:grid;grid-template-columns:auto auto;gap:10px}
+</style></head><body><div id="ui">
+<div id="top"><span id="score">Coins: 0</span><span id="msg"></span><button id="move">Move</button></div>
+<div id="pad"><div id="knob"></div></div>
+<div id="btns"><button id="horn">Horn</button><button id="turbo">Turbo</button><button id="brake">Brake</button><button id="gas">GO</button><span></span><button id="rev">Back</button></div>
+<div id="menu"><h1>AR RC Adventure</h1><p>Play in a clear space with a grown-up nearby.</p>
+<button id="camBtn">Play with Camera</button><button id="arBtn">Play in AR</button><button id="flatBtn">Play in 3D</button><p id="note"></p></div>
+</div>
+<script>addEventListener('error',e=>{const n=document.getElementById('note');if(n)n.textContent='Error: '+(e.message||'a file did not load. Check the internet.')},true)</script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.min.js"></script>
+<script>
+const T=THREE,$=id=>document.getElementById(id);
+const renderer=new T.WebGLRenderer({antialias:true,alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));renderer.setSize(innerWidth,innerHeight);
+document.body.prepend(renderer.domElement);
+const scene=new T.Scene(),camera=new T.PerspectiveCamera(60,innerWidth/innerHeight,.01,50);
+scene.add(new T.HemisphereLight(0xffffff,0x555566,2));
+const sun=new T.DirectionalLight(0xffffff,1.5);sun.position.set(1,3,2);scene.add(sun);
+const mat=c=>new T.MeshStandardMaterial({color:c,roughness:.35,metalness:.2});
+function mesh(g,c,x,y,z,p){const m=new T.Mesh(g,mat(c));m.position.set(x,y,z);p.add(m);return m}
+const box=(w,h,d)=>new T.BoxGeometry(w,h,d);
+const car=new T.Group(),wheels=[];scene.add(car);
+mesh(box(.11,.03,.26),0xe8412c,0,.045,0,car);
+mesh(box(.095,.045,.11),0x14324a,0,.082,-.02,car);
+mesh(box(.098,.008,.09),0xe8412c,0,.108,-.025,car);
+mesh(box(.13,.006,.03),0xffc20e,0,.095,-.125,car);
+for(const s of[-1,1]){mesh(box(.024,.012,.004),0xffffcc,.033*s,.05,.131,car);
+ for(const z of[-.085,.085]){const w=new T.Group();w.position.set(.07*s,.032,z);car.add(w);
+  const spin=new T.Group();w.add(spin);
+  mesh(new T.CylinderGeometry(.032,.032,.028,18),0x111111,0,0,0,spin).rotation.z=Math.PI/2;
+  mesh(box(.03,.04,.008),0xdddddd,0,0,0,spin);wheels.push({w,spin,front:z>0})}}
+const ring=new T.Mesh(new T.RingGeometry(.09,.11,32).rotateX(-Math.PI/2),new T.MeshBasicMaterial({color:0x22ddff}));
+ring.visible=false;scene.add(ring);
+const coins=[],grid=new T.GridHelper(8,40,0x88aa88,0x99bb99);scene.add(grid);
+let vx=0,vz=0,hitAt=0,score=0,mode=null,placed=false,speed=0,heading=0,hitSource=null,last=0,turboUntil=0;
+function addCoins(){coins.forEach(c=>scene.remove(c));coins.length=0;
+ const r=mode==='cam'?.35:.6;
+ for(let i=0;i<6;i++){const a=i*Math.PI/3,c=mesh(new T.CylinderGeometry(.035,.035,.008,20).rotateX(Math.PI/2),0xffc20e,
+  car.position.x+Math.sin(a)*r,car.position.y+.05,car.position.z+Math.cos(a)*r,scene);coins.push(c)}}
+function place(p,h){car.position.copy(p);heading=h;speed=0;vx=vz=0;placed=true;car.visible=true;ring.visible=false;addCoins()}
+
+// Sound is synthesised, so there are no audio files to go missing.
+let ac,osc,vol;
+function audio(){if(ac)return;ac=new(window.AudioContext||window.webkitAudioContext)();
+ osc=ac.createOscillator();vol=ac.createGain();osc.type='sawtooth';vol.gain.value=0;osc.connect(vol).connect(ac.destination);osc.start()}
+function beep(f,d){const o=ac.createOscillator(),g=ac.createGain();o.type='square';o.frequency.value=f;g.gain.value=.08;
+ o.connect(g).connect(ac.destination);o.start();o.stop(ac.currentTime+d)}
+
+const held={};
+for(const id of['gas','rev','brake']){const b=$(id);
+ b.onpointerdown=e=>{b.setPointerCapture(e.pointerId);held[id]=true};
+ b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>held[id]=false}
+let steer=0;const pad=$('pad'),knob=$('knob');
+function joy(e){const r=pad.getBoundingClientRect();steer=Math.max(-1,Math.min(1,(e.clientX-r.left-r.width/2)/55));knob.style.left=42+steer*42+'px'}
+pad.onpointerdown=e=>{pad.setPointerCapture(e.pointerId);joy(e)};
+pad.onpointermove=e=>{if(pad.hasPointerCapture(e.pointerId))joy(e)};
+pad.onpointerup=pad.onpointercancel=()=>{steer=0;knob.style.left='42px'};
+$('horn').onclick=()=>beep(390,.35);
+$('turbo').onclick=()=>{turboUntil=performance.now()+2000;beep(800,.15)};
+$('move').onclick=()=>{if(mode==='ar'){placed=false;car.visible=false}else if(mode==='cam')placeCam();else place(new T.Vector3(),0)};
+document.querySelectorAll('button,#pad').forEach(el=>el.addEventListener('beforexrselect',e=>e.preventDefault()));
+
+function start(m){mode=m;audio();ac.resume();$('menu').style.display='none'}
+const placeCam=()=>place(new T.Vector3(0,0,-1.1),Math.PI);
+let video=null,found=[];
+async function askCamera(){
+ if(video)return true;
+ const say=t=>{$('note').textContent=t;return false};
+ if(!isSecureContext||!navigator.mediaDevices)return say('Camera blocked: open this page from an https:// link in Chrome.');
+ try{const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+  if(video){stream.getTracks().forEach(t=>t.stop());return true}
+  const v=document.createElement('video');v.muted=true;v.playsInline=true;v.autoplay=true;v.srcObject=stream;
+  document.body.prepend(v);video=v;await v.play();say('Camera ready. Tap Play with Camera.');return true;
+ }catch(e){return say({NotAllowedError:'Camera permission is off. Tap the lock icon by the address, allow Camera, then reload.',
+  NotFoundError:'No camera found on this device.',NotReadableError:'Another app is using the camera. Close it and try again.'}[e.name]||'Camera error: '+e.name)}}
+askCamera();
+const marks=document.createElement('div');$('ui').prepend(marks);
+async function detectLoop(){
+ $('msg').textContent='Loading object detector...';
+ let model;try{model=await cocoSsd.load({base:'lite_mobilenet_v2'})}catch(e){$('msg').textContent='Object detector did not load';return}
+ $('msg').textContent='';
+ while(mode==='cam'){
+  try{if(!document.hidden){const list=await model.detect(video,10,.5);
+   const k=Math.max(innerWidth/video.videoWidth,innerHeight/video.videoHeight),
+    ox=(innerWidth-video.videoWidth*k)/2,oy=(innerHeight-video.videoHeight*k)/2;
+   found=list.map(d=>({name:d.class,x:d.bbox[0]*k+ox,y:d.bbox[1]*k+oy,w:d.bbox[2]*k,h:d.bbox[3]*k}));
+   marks.replaceChildren(...found.map(f=>{const el=document.createElement('div');el.textContent=f.name;
+    el.style.cssText=`position:absolute;border:2px solid #ffc20e;left:${f.x}px;top:${f.y}px;width:${f.w}px;height:${f.h}px`;return el}))}}catch(e){console.warn(e)}
+  await new Promise(r=>setTimeout(r,400))}}
+// An obstacle's floor area is estimated as the bottom part of its box.
+function blockedBy(x,z){const v=new T.Vector3(x,.03,z).project(camera),
+ px=(v.x+1)/2*innerWidth,py=(1-v.y)/2*innerHeight;
+ return found.find(f=>{const living=['person','cat','dog','bird'].includes(f.name);
+  return px>f.x&&px<f.x+f.w&&py<f.y+f.h&&py>f.y+f.h*(living?.5:.75)})}
+$('camBtn').onclick=async()=>{
+ audio();ac.resume();
+ if(!await askCamera())return;
+ start('cam');grid.visible=false;camera.position.set(0,1,0);camera.lookAt(0,0,-1.1);placeCam();detectLoop()};
+// Camera mode: tap the floor to move the car there.
+renderer.domElement.addEventListener('pointerdown',e=>{if(mode!=='cam')return;
+ const ray=new T.Raycaster();ray.setFromCamera(new T.Vector2(e.clientX/innerWidth*2-1,1-e.clientY/innerHeight*2),camera);
+ const hit=ray.ray.intersectPlane(new T.Plane(new T.Vector3(0,1,0),0),new T.Vector3());
+ if(hit&&hit.length()<4)place(hit,heading)});
+$('flatBtn').onclick=()=>{start('flat');scene.background=new T.Color(0x9fd4f5);place(new T.Vector3(),0)};
+if(navigator.xr)navigator.xr.isSessionSupported('immersive-ar').then(ok=>{if(!ok)noAR()}).catch(noAR);else noAR();
+function noAR(){$('arBtn').style.display='none';$('note').textContent='AR is not available here. It needs Chrome on an ARCore Android phone and an https:// address.'}
+$('arBtn').onclick=async()=>{try{
+ if(video){video.srcObject.getTracks().forEach(t=>t.stop());video.remove();video=null}
+ const s=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['hit-test','dom-overlay'],domOverlay:{root:$('ui')}});
+ start('ar');scene.background=null;grid.visible=false;car.visible=false;placed=false;
+ renderer.xr.enabled=true;renderer.xr.setReferenceSpaceType('local');await renderer.xr.setSession(s);
+ hitSource=await s.requestHitTestSource({space:await s.requestReferenceSpace('viewer')});
+ s.addEventListener('select',()=>{if(placed||!ring.visible)return;
+  const d=renderer.xr.getCamera().getWorldDirection(new T.Vector3());place(ring.position,Math.atan2(d.x,d.z))});
+ s.addEventListener('end',()=>location.reload());
+}catch(e){$('menu').style.display='flex';$('note').textContent='Could not start AR: '+e.message}};
+
+renderer.setAnimationLoop((t,frame)=>{
+ const dt=Math.min((t-last)/1000,.05);last=t;
+ if(mode==='ar'&&!placed&&frame&&hitSource){
+  const hit=frame.getHitTestResults(hitSource)[0];
+  const pose=hit&&hit.getPose(renderer.xr.getReferenceSpace());
+  // Accept only roughly flat surfaces.
+  ring.visible=!!pose&&pose.transform.matrix[5]>.9;
+  if(ring.visible)ring.position.copy(pose.transform.position);
+  $('msg').textContent=ring.visible?'Tap to place the car':'Move the phone to find the floor';
+ }else if(mode!=='cam'||found.length)$('msg').textContent='';
+ if(mode&&placed){
+  const boost=t<turboUntil||performance.now()<turboUntil;
+  const target=held.brake?0:held.gas?(boost?1:.55):held.rev?-.3:0;
+  speed+=(target-speed)*Math.min(1,dt*(held.brake?8:target?2.2:1.1));
+  heading-=steer*speed*7*dt;
+  const grip=Math.min(1,dt*(held.brake?2:9));
+  vx+=(Math.sin(heading)*speed-vx)*grip;vz+=(Math.cos(heading)*speed-vz)*grip;
+  const nx=car.position.x+vx*dt,nz=car.position.z+vz*dt;
+  const wall=mode==='cam'&&blockedBy(nx,nz);
+  if(wall&&!blockedBy(car.position.x,car.position.z)){
+   speed=-speed*.3;vx=-vx*.3;vz=-vz*.3;
+   if(t-hitAt>800){hitAt=t;beep(90,.2);navigator.vibrate&&navigator.vibrate(80)}
+  }else{car.position.x=nx;car.position.z=nz}
+  if(wall)$('msg').textContent=(['person','cat','dog','bird'].includes(wall.name)?'Careful! ':'Bump! ')+wall.name+' ahead';
+  car.rotation.order='YXZ';
+  car.rotation.z=steer*speed*.12+(t-hitAt<300?Math.sin(t/20)*.06:0);
+  car.rotation.x=(speed-target)*.12;
+  for(const o of wheels){o.spin.rotation.x+=speed*dt/.032;if(o.front)o.w.rotation.y=-steer*.45}
+  for(let i=coins.length-1;i>=0;i--){const c=coins[i];c.rotation.y+=dt*3;
+   if(Math.hypot(c.position.x-car.position.x,c.position.z-car.position.z)<.12){
+    scene.remove(c);coins.splice(i,1);$('score').textContent='Coins: '+(++score);beep(1200,.12)}}
+  if(!coins.length)addCoins();
+ }
+ car.rotation.y=heading;
+ if(mode==='flat'){camera.position.set(car.position.x-Math.sin(heading)*.6,.4,car.position.z-Math.cos(heading)*.6);
+  camera.lookAt(car.position.x,.05,car.position.z)}
+ if(osc){osc.frequency.value=60+Math.abs(speed)*260;vol.gain.value=placed&&!document.hidden?.015+Math.abs(speed)*.04:0}
+ renderer.render(scene,camera);
+});
+addEventListener('resize',()=>{if(renderer.xr.isPresenting)return;camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+</script></body></html>
