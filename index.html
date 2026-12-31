@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Air strings</title>
+<style>
+  html,body{margin:0;height:100%;background:#08070d;color:#eee;font-family:system-ui,sans-serif}
+  canvas{width:100%;height:100%;object-fit:contain;display:block}
+  #bar{position:fixed;left:12px;right:12px;bottom:12px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  button{font:inherit;padding:10px 18px;border:0;border-radius:6px;background:#b9a2ff;color:#120c22;cursor:pointer}
+  #msg{background:#000a;padding:8px 12px;border-radius:6px}
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<div id="bar">
+  <button id="start">Start camera</button>
+  <button id="clear">Clear strings</button>
+  <span id="msg">Pinch with both hands close together, pull apart, release. Then pluck with your fingers.</span>
+</div>
+<script type="module">
+const V = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const c = document.getElementById('c'), g = c.getContext('2d');
+const msg = document.getElementById('msg');
+const video = document.createElement('video');
+video.playsInline = true; video.muted = true;
+let hands, audio, strings = [], draft = null, last = {}, lastTime = -1;
+
+const dist = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+
+// Plucked-string sound (Karplus-Strong)
+function play(freq){
+  const sr = audio.sampleRate, n = Math.round(sr/freq);
+  const buf = audio.createBuffer(1, sr*2, sr), d = buf.getChannelData(0);
+  for(let i=0;i<d.length;i++)
+    d[i] = i<n ? Math.random()*2-1 : 0.498*(d[i-n]+d[i-n+1]);
+  const src = audio.createBufferSource(), vol = audio.createGain();
+  src.buffer = buf; vol.gain.value = 0.5;
+  src.connect(vol).connect(audio.destination); src.start();
+}
+
+// Longer string gives a lower note (pentatonic, so it always sounds good)
+const NOTES = [130.8,146.8,164.8,196,220,261.6,293.7,329.6,392,440,523.3,587.3,659.3];
+const noteFor = len => NOTES[Math.max(0, Math.min(12, Math.round(12 - (len-120)/70)))];
+
+const side = (a,b,p) => Math.sign((b.x-a.x)*(p.y-a.y) - (b.y-a.y)*(p.x-a.x));
+const crosses = (p,q,a,b) => side(a,b,p)!==side(a,b,q) && side(p,q,a)!==side(p,q,b);
+
+function glow(a,b,color,wobble){
+  const mx=(a.x+b.x)/2, my=(a.y+b.y)/2 + Math.sin(performance.now()/15)*wobble;
+  g.strokeStyle=color; g.shadowColor=color; g.shadowBlur=22; g.lineWidth=5;
+  g.beginPath(); g.moveTo(a.x,a.y); g.quadraticCurveTo(mx,my,b.x,b.y); g.stroke();
+  g.fillStyle='#fff';
+  for(const p of [a,b]){ g.beginPath(); g.arc(p.x,p.y,7,0,7); g.fill(); }
+  g.shadowBlur=0;
+}
+
+function loop(){
+  requestAnimationFrame(loop);
+  if(video.currentTime===lastTime) return;
+  lastTime = video.currentTime;
+  const res = hands.detectForVideo(video, performance.now());
+
+  g.save(); g.translate(c.width,0); g.scale(-1,1);
+  g.drawImage(video,0,0,c.width,c.height); g.restore();
+
+  const now = {}, pinches = [];
+  res.landmarks.forEach((lm,i)=>{
+    const P = lm.map(p=>({x:(1-p.x)*c.width, y:p.y*c.height}));
+    const key = res.handedness[i][0].categoryName;
+    const size = dist(P[0],P[9]);
+    const pinching = dist(P[4],P[8]) < size*0.35;
+    if(pinching) pinches.push({x:(P[4].x+P[8].x)/2, y:(P[4].y+P[8].y)/2, size});
+    now[key] = P;
+    g.fillStyle = pinching ? '#fff' : '#ff9ad5';
+    for(const t of [4,8,12,16,20]){ g.beginPath(); g.arc(P[t].x,P[t].y,8,0,7); g.fill(); }
+    if(!pinching && last[key]) for(const t of [8,12,16,20])
+      for(const s of strings)
+        if(performance.now()-s.hit>200 && crosses(last[key][t],P[t],s.a,s.b)){
+          play(s.freq); s.hit=performance.now();
+        }
+  });
+  last = now;
+
+  if(pinches.length===2){
+    const [p,q] = pinches;
+    if(!draft && dist(p,q) < p.size*1.5) draft = {a:p,b:q};
+    else if(draft) draft = {a:p,b:q};
+  } else if(draft){
+    const len = dist(draft.a,draft.b);
+    if(len>120 && strings.length<10){
+      const s = {a:draft.a, b:draft.b, freq:noteFor(len), hit:performance.now()};
+      strings.push(s); play(s.freq);
+    }
+    draft = null;
+  }
+
+  for(const s of strings){
+    const age = performance.now()-s.hit;
+    glow(s.a, s.b, age<500 ? '#ff9ad5' : '#8fd8ff', age<500 ? 18*(1-age/500) : 0);
+  }
+  if(draft) glow(draft.a, draft.b, '#b9a2ff', 0);
+}
+
+document.getElementById('clear').onclick = ()=> strings = [];
+document.getElementById('start').onclick = async e=>{
+  e.target.disabled = true;
+  audio = new AudioContext();
+  try{
+    msg.textContent = 'Loading hand tracking…';
+    const {HandLandmarker, FilesetResolver} = await import(V + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(V + '/wasm');
+    hands = await HandLandmarker.createFromOptions(files, {
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+      runningMode:'VIDEO', numHands:2
+    });
+    video.srcObject = await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720}});
+    await video.play();
+    c.width = video.videoWidth; c.height = video.videoHeight;
+    msg.textContent = 'Pinch both hands together, pull apart, release. Pluck with your fingers.';
+    loop();
+  }catch(err){
+    msg.textContent = 'Could not start. Check internet and camera permission. (' + err.message + ')';
+    e.target.disabled = false;
+  }
+};
+</script>
+</body>
+</html>
