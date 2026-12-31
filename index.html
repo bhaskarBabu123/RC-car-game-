@@ -16,7 +16,12 @@
 <canvas id="c" width="1280" height="720"></canvas>
 <div id="bar">
   <button id="start">Start camera</button>
-  <button id="clear">Clear strings</button>
+  <button id="add">Add lines: ON</button>
+  <button id="undo">Undo</button>
+  <button id="clear">Clear</button>
+  <select id="tone"><option value="guitar">Guitar</option><option value="bell">Bell</option><option value="synth">Synth</option></select>
+  <label>My song <input id="song" type="file" accept="audio/*"></label>
+  <button id="rec">Record</button>
   <span id="msg">Pinch with both hands close together, pull apart, release. Then pluck with your fingers.</span>
 </div>
 <script type="module">
@@ -25,7 +30,51 @@ const c = document.getElementById('c'), g = c.getContext('2d');
 const msg = document.getElementById('msg');
 const video = document.createElement('video');
 video.playsInline = true; video.muted = true;
-let hands, audio, strings = [], draft = null, last = {}, lastTime = -1;
+let hands, audio, out, rec, strings = [], draft = null, last = {}, lastTime = -1;
+let adding = true, hold = null, vStart = 0, vDone = false;
+let off = {x:0,y:0}, ref = null;
+const player = new Audio();
+try{ strings = JSON.parse(localStorage.getItem('airStrings')||'[]').map(s=>({...s,hit:0})); }catch(e){}
+const save = ()=>{ try{ localStorage.setItem('airStrings', JSON.stringify(strings)); }catch(e){} };
+const $ = id => document.getElementById(id);
+
+// Camera-shift tracking: match background patches against a reference frame
+const small = document.createElement('canvas'); small.width=160; small.height=90;
+const sg = small.getContext('2d',{willReadFrequently:true});
+function track(boxes){
+  sg.save(); sg.translate(160,0); sg.scale(-1,1); sg.drawImage(video,0,0,160,90); sg.restore();
+  const d = sg.getImageData(0,0,160,90).data, f = new Uint8Array(14400);
+  for(let i=0;i<14400;i++) f[i]=(d[i*4]+d[i*4+1]*2+d[i*4+2])>>2;
+  if(!ref){ ref={f, base:{...off}}; return; }
+  const sx=160/c.width, sy=90/c.height;
+  const gx=Math.round((off.x-ref.base.x)*sx), gy=Math.round((off.y-ref.base.y)*sy);
+  const xs=[], ys=[];
+  for(const px of [12,36,108,132]) for(const py of [10,34,58]){
+    if(boxes.some(b=>px*c.width/160>b.x0-60 && px*c.width/160<b.x1+60 && py*c.height/90>b.y0-60 && py*c.height/90<b.y1+60)) continue;
+    let min=1e9, max=0, best=1e9, bx=0, by=0;
+    for(let y=0;y<16;y+=2) for(let x=0;x<16;x+=2){ const v=ref.f[(py+y)*160+px+x]; min=Math.min(min,v); max=Math.max(max,v); }
+    if(max-min<30) continue; // plain wall: nothing to follow
+    for(let dy=gy-6;dy<=gy+6;dy++) for(let dx=gx-6;dx<=gx+6;dx++){
+      if(px+dx<0||px+dx>144||py+dy<0||py+dy>74) continue;
+      let e=0;
+      for(let y=0;y<16;y+=2) for(let x=0;x<16;x+=2) e+=Math.abs(ref.f[(py+y)*160+px+x]-f[(py+dy+y)*160+px+dx+x]);
+      if(e<best){best=e;bx=dx;by=dy;}
+    }
+    if(best<64*20){xs.push(bx);ys.push(by);}
+  }
+  if(xs.length<3) return;
+  const med=a=>a.sort((m,n)=>m-n)[a.length>>1];
+  const x=med(xs), y=med(ys);
+  off={x:ref.base.x+x/sx, y:ref.base.y+y/sy};
+  if(Math.abs(x)>8||Math.abs(y)>6) ref={f, base:{...off}};
+}
+const toWorld = p => ({x:p.x-off.x, y:p.y-off.y});
+const toScreen = p => ({x:p.x+off.x, y:p.y+off.y});
+function near(p,a,b){
+  const dx=b.x-a.x, dy=b.y-a.y;
+  const t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy)));
+  return Math.hypot(p.x-a.x-t*dx, p.y-a.y-t*dy)<30;
+}
 
 const dist = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
 
@@ -37,7 +86,16 @@ function play(freq){
     d[i] = i<n ? Math.random()*2-1 : 0.498*(d[i-n]+d[i-n+1]);
   const src = audio.createBufferSource(), vol = audio.createGain();
   src.buffer = buf; vol.gain.value = 0.5;
-  src.connect(vol).connect(audio.destination); src.start();
+  const tone = $('tone').value;
+  if(tone!=='guitar'){
+    const o = audio.createOscillator(), t = audio.currentTime;
+    o.type = tone==='bell' ? 'sine' : 'sawtooth';
+    o.frequency.value = tone==='bell' ? freq*2 : freq;
+    vol.gain.setValueAtTime(tone==='bell'?0.4:0.15,t);
+    vol.gain.exponentialRampToValueAtTime(0.001,t+1.5);
+    o.connect(vol).connect(out); o.start(); o.stop(t+1.5); return;
+  }
+  src.connect(vol).connect(out); src.start();
 }
 
 // Longer string gives a lower note (pentatonic, so it always sounds good)
@@ -65,7 +123,11 @@ function loop(){
   g.save(); g.translate(c.width,0); g.scale(-1,1);
   g.drawImage(video,0,0,c.width,c.height); g.restore();
 
+  track(res.landmarks.map(lm=>({
+    x0:Math.min(...lm.map(p=>(1-p.x)*c.width)), x1:Math.max(...lm.map(p=>(1-p.x)*c.width)),
+    y0:Math.min(...lm.map(p=>p.y*c.height)), y1:Math.max(...lm.map(p=>p.y*c.height))})));
   const now = {}, pinches = [];
+  let vSign = false;
   res.landmarks.forEach((lm,i)=>{
     const P = lm.map(p=>({x:(1-p.x)*c.width, y:p.y*c.height}));
     const key = res.handedness[i][0].categoryName;
@@ -73,40 +135,71 @@ function loop(){
     const pinching = dist(P[4],P[8]) < size*0.35;
     if(pinching) pinches.push({x:(P[4].x+P[8].x)/2, y:(P[4].y+P[8].y)/2, size});
     now[key] = P;
+    const up = t => dist(P[t],P[0]) > dist(P[t-2],P[0])*1.15;
+    if(!pinching && up(8) && up(12) && !up(16) && !up(20)) vSign = true;
     g.fillStyle = pinching ? '#fff' : '#ff9ad5';
     for(const t of [4,8,12,16,20]){ g.beginPath(); g.arc(P[t].x,P[t].y,8,0,7); g.fill(); }
     if(!pinching && last[key]) for(const t of [8,12,16,20])
       for(const s of strings)
-        if(performance.now()-s.hit>200 && crosses(last[key][t],P[t],s.a,s.b)){
+        if(performance.now()-s.hit>200 && crosses(last[key][t],P[t],toScreen(s.a),toScreen(s.b))){
           play(s.freq); s.hit=performance.now();
         }
   });
   last = now;
 
-  if(pinches.length===2){
+  // V sign held for 1 second: play or pause your song
+  if(!vSign){ vStart=0; vDone=false; }
+  else if(!vStart) vStart=performance.now();
+  else if(!vDone && performance.now()-vStart>1000 && player.src){
+    vDone=true; player.paused ? player.play() : player.pause();
+  }
+
+  // One-hand pinch held on a line for 1 second deletes it
+  const target = adding && !draft && pinches.length===1 &&
+    strings.find(s=>near(pinches[0], toScreen(s.a), toScreen(s.b)));
+  if(!target) hold=null;
+  else if(hold?.s!==target) hold={s:target, t:performance.now()};
+  else if(performance.now()-hold.t>1000){ strings=strings.filter(s=>s!==target); hold=null; save(); }
+
+  if(adding && pinches.length===2){
     const [p,q] = pinches;
-    if(!draft && dist(p,q) < p.size*1.5) draft = {a:p,b:q};
-    else if(draft) draft = {a:p,b:q};
+    if(draft || dist(p,q) < p.size*1.5) draft = {a:p,b:q};
   } else if(draft){
     const len = dist(draft.a,draft.b);
-    if(len>120 && strings.length<10){
-      const s = {a:draft.a, b:draft.b, freq:noteFor(len), hit:performance.now()};
-      strings.push(s); play(s.freq);
+    if(len>120 && strings.length<20){
+      const s = {a:toWorld(draft.a), b:toWorld(draft.b), freq:noteFor(len), hit:performance.now()};
+      strings.push(s); play(s.freq); save();
     }
     draft = null;
   }
 
   for(const s of strings){
     const age = performance.now()-s.hit;
-    glow(s.a, s.b, age<500 ? '#ff9ad5' : '#8fd8ff', age<500 ? 18*(1-age/500) : 0);
+    glow(toScreen(s.a), toScreen(s.b), hold?.s===s ? '#ff6b6b' : age<500 ? '#ff9ad5' : '#8fd8ff', age<500 ? 18*(1-age/500) : 0);
   }
   if(draft) glow(draft.a, draft.b, '#b9a2ff', 0);
 }
 
-document.getElementById('clear').onclick = ()=> strings = [];
+$('add').onclick = e=>{ adding=!adding; draft=null; e.target.textContent='Add lines: '+(adding?'ON':'OFF'); };
+$('undo').onclick = ()=>{ strings.pop(); save(); };
+$('song').onchange = e=>{ if(e.target.files[0]) player.src=URL.createObjectURL(e.target.files[0]); };
+$('rec').onclick = e=>{
+  if(!out) return;
+  if(rec?.state==='recording'){ rec.stop(); e.target.textContent='Record'; return; }
+  const tap = audio.createMediaStreamDestination(); out.connect(tap);
+  const stream = new MediaStream([...c.captureStream(30).getTracks(), ...tap.stream.getTracks()]);
+  const parts=[]; rec = new MediaRecorder(stream);
+  rec.ondataavailable = ev=>parts.push(ev.data);
+  rec.onstop = ()=>{ const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob(parts,{type:rec.mimeType})); a.download='air_strings.webm'; a.click(); };
+  rec.start(); e.target.textContent='Stop and save';
+};
+$('clear').onclick = ()=>{ strings = []; save(); };
 document.getElementById('start').onclick = async e=>{
   e.target.disabled = true;
-  audio = new AudioContext();
+  if(!audio){
+    audio = new AudioContext(); out = audio.createGain(); out.connect(audio.destination);
+    audio.createMediaElementSource(player).connect(out);
+  }
   try{
     msg.textContent = 'Loading hand tracking…';
     const {HandLandmarker, FilesetResolver} = await import(V + '/vision_bundle.mjs');
